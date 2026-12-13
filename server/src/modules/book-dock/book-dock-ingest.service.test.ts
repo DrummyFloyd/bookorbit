@@ -4,6 +4,7 @@ import { mkdir, realpath, stat } from 'fs/promises';
 
 import { UploadValidatorService } from '../upload/upload-validator.service';
 import { BookDockIngestService } from './book-dock-ingest.service';
+import { mergeBookDockMetadata } from './book-dock-finalize.service';
 import { buildSingleBookCandidate } from '../scanner/lib/walk';
 import { inspectEpubMediaOverlayFields } from '../reader/epub/epub-media-overlay-capability';
 import { waitForDirectoryStability } from '../../common/utils/fs-stability.utils';
@@ -51,6 +52,7 @@ function makeService(bookDockPath = '/books/book-dock') {
     update: vi.fn(),
     countsByStatus: vi.fn().mockResolvedValue({}),
     findLibraryFormats: vi.fn().mockResolvedValue({ name: 'Fiction', allowedFormats: [] }),
+    findLibraryRegexMetadata: vi.fn().mockResolvedValue(null),
   };
 
   const realValidator = new UploadValidatorService();
@@ -79,6 +81,8 @@ function makeService(bookDockPath = '/books/book-dock') {
   };
 
   const metadataFetchPipeline = {};
+
+  const regexMetadata = { evaluate: vi.fn() };
 
   const processingState = {
     isPaused: vi.fn().mockResolvedValue(false),
@@ -111,6 +115,7 @@ function makeService(bookDockPath = '/books/book-dock') {
     gateway as never,
     dockRegistry as never,
     keptFiles as never,
+    regexMetadata as never,
   );
 
   return {
@@ -126,6 +131,7 @@ function makeService(bookDockPath = '/books/book-dock') {
     gateway,
     dockRegistry,
     keptFiles,
+    regexMetadata,
   };
 }
 
@@ -845,6 +851,7 @@ describe('BookDockIngestService', () => {
         fileName: 'Batman #007.cbz',
         embeddedMetadata: {},
         expectedTitle: 'Batman #007',
+        expectedSeries: { seriesName: 'Batman', seriesIndex: '7' },
       },
       {
         fileName: 'Saga.Volume.1.cbz',
@@ -856,7 +863,7 @@ describe('BookDockIngestService', () => {
         embeddedMetadata: { title: '  Canonical Title  ' },
         expectedTitle: 'Canonical Title',
       },
-    ])('searches for $fileName with title "$expectedTitle"', async ({ fileName, embeddedMetadata, expectedTitle }) => {
+    ])('searches for $fileName with title "$expectedTitle"', async ({ fileName, embeddedMetadata, expectedTitle, expectedSeries }) => {
       const { service, appSettings, repo, metadataFetchPipeline } = makeService();
       appSettings.isBookDockAutoFetchEnabled.mockResolvedValue(true);
       repo.findById.mockResolvedValue({ id: 8, fileName, status: 'ready', embeddedMetadata });
@@ -868,6 +875,7 @@ describe('BookDockIngestService', () => {
         {
           title: expectedTitle,
           author: undefined,
+          ...expectedSeries,
           isbn: undefined,
           isAudiobook: false,
         },
@@ -876,7 +884,157 @@ describe('BookDockIngestService', () => {
         { coverMedia: { hasEbook: true, hasAudio: false }, lockedCoverSlots: ['audio'], cacheDirective: { policy: 'default', allowFallback: true } },
       );
       expect(repo.update).toHaveBeenNthCalledWith(1, 8, { status: 'fetching' });
-      expect(repo.update).toHaveBeenNthCalledWith(2, 8, { status: 'ready' });
+      expect(repo.update).toHaveBeenNthCalledWith(
+        2,
+        8,
+        expectedSeries ? expect.objectContaining({ status: 'ready', fetchedMetadata: expectedSeries }) : { status: 'ready' },
+      );
+    });
+
+    it('searches a release-style file name with no embedded title by series and volume', async () => {
+      const { service, appSettings, repo, metadataFetchPipeline } = makeService();
+      appSettings.isBookDockAutoFetchEnabled.mockResolvedValue(true);
+      repo.findById.mockResolvedValue({
+        id: 8,
+        fileName: 'Berserk T21 (Miura) (2007) [Digital-1920] [Manga FR] (PRiNTER-PapriKa+).cbz',
+        status: 'ready',
+        embeddedMetadata: {},
+      });
+      (metadataFetchPipeline as any).runWithSources = vi.fn().mockResolvedValue({ resolved: {}, sources: {} });
+
+      await (service as any).autoFetchMetadataAsync(8);
+
+      expect(metadataFetchPipeline.runWithSources).toHaveBeenCalledWith(
+        { title: 'Berserk Tome 21', author: 'Miura', seriesName: 'Berserk', seriesIndex: '21', isbn: undefined, isAudiobook: false },
+        {},
+        undefined,
+        expect.anything(),
+      );
+    });
+
+    describe('file name hints as a last-resort fill', () => {
+      const berserk = 'Berserk T21 (Miura) (2007) [Digital-1920] [Manga FR] (PRiNTER-PapriKa+).cbz';
+
+      async function fetchFor(embeddedMetadata: object, resolved: object = {}, sources: object = {}) {
+        const { service, appSettings, repo, metadataFetchPipeline } = makeService();
+        appSettings.isBookDockAutoFetchEnabled.mockResolvedValue(true);
+        repo.findById.mockResolvedValue({ id: 8, fileName: berserk, status: 'ready', embeddedMetadata });
+        (metadataFetchPipeline as any).runWithSources = vi.fn().mockResolvedValue({ resolved, sources });
+        await (service as any).autoFetchMetadataAsync(8);
+        return repo.update.mock.calls.find(([, updates]) => 'fetchedMetadata' in updates)?.[1];
+      }
+
+      it('fills series, volume and author from the name when nothing else has them, labelled as the file name', async () => {
+        const updates = await fetchFor({});
+        expect(updates.fetchedMetadata).toEqual({ seriesName: 'Berserk', seriesIndex: '21', authors: ['Miura'] });
+        expect(updates.fetchedMetadataSources).toEqual({ seriesName: 'filename', authors: 'filename' });
+        expect(updates.confidence).toBeNull();
+      });
+
+      it('never fills over embedded series or authors', async () => {
+        const updates = await fetchFor({ seriesName: 'Embedded', authors: ['Someone'] });
+        expect(updates?.fetchedMetadata?.seriesName).toBeUndefined();
+        expect(updates?.fetchedMetadata?.seriesIndex).toBeUndefined();
+        expect(updates?.fetchedMetadata?.authors).toBeUndefined();
+      });
+
+      it('never fills over a provider result and keeps its confidence', async () => {
+        const updates = await fetchFor(
+          { title: 'Berserk' },
+          { title: 'Berserk', seriesName: 'Berserk Deluxe', authors: ['Kentaro Miura'] },
+          { title: 'google', seriesName: 'google', authors: 'google' },
+        );
+        expect(updates.fetchedMetadata).toMatchObject({ seriesName: 'Berserk Deluxe', authors: ['Kentaro Miura'] });
+        expect(updates.fetchedMetadata.seriesIndex).toBeUndefined();
+        expect(updates.fetchedMetadataSources).toEqual({ title: 'google', seriesName: 'google', authors: 'google' });
+        expect(updates.confidence).toBeGreaterThan(0);
+      });
+
+      it('fills when the provider confidence is under the auto-finalize threshold', async () => {
+        const updates = await fetchFor({ authors: ['Miura'] }, { authors: ['Miura'] }, { authors: 'google' });
+        expect(updates.confidence).toBe(30);
+        expect(updates.fetchedMetadata).toMatchObject({ seriesName: 'Berserk', seriesIndex: '21' });
+      });
+
+      it('fills nothing when the provider found the book above the threshold', async () => {
+        const isbn = { isbn13: '9781401284770' };
+        const updates = await fetchFor(isbn, isbn, { isbn13: 'google' });
+        expect(updates.confidence).toBeGreaterThanOrEqual(80);
+        expect(updates.fetchedMetadata).toEqual(isbn);
+      });
+
+      it("uses the dock's own threshold over the global one", async () => {
+        const { service, appSettings, repo, metadataFetchPipeline, dockRegistry } = makeService();
+        appSettings.isBookDockAutoFetchEnabled.mockResolvedValue(true);
+        dockRegistry.findById.mockResolvedValue({ id: 3, autoFetchMetadata: true, autoFinalizeThreshold: 20 });
+        repo.findById.mockResolvedValue({ id: 8, fileName: berserk, status: 'ready', dockId: 3, embeddedMetadata: { authors: ['Miura'] } });
+        (metadataFetchPipeline as any).runWithSources = vi
+          .fn()
+          .mockResolvedValue({ resolved: { authors: ['Miura'] }, sources: { authors: 'google' } });
+        await (service as any).autoFetchMetadataAsync(8);
+        const updates = repo.update.mock.calls.find(([, u]) => 'fetchedMetadata' in u)?.[1];
+        expect(updates.confidence).toBe(30);
+        expect(updates.fetchedMetadata.seriesName).toBeUndefined();
+      });
+
+      it('lets a manual selection win over the filled hints', () => {
+        const merged = mergeBookDockMetadata(
+          {},
+          { seriesName: 'Berserk', seriesIndex: '21', authors: ['Miura'] },
+          { seriesName: 'Chosen', seriesIndex: '3', authors: ['Picked'] },
+        );
+        expect(merged).toMatchObject({ seriesName: 'Chosen', seriesIndex: '3', authors: ['Picked'] });
+      });
+
+      it('does not fill when the name gave no volume', async () => {
+        const { service, appSettings, repo, metadataFetchPipeline } = makeService();
+        appSettings.isBookDockAutoFetchEnabled.mockResolvedValue(true);
+        repo.findById.mockResolvedValue({ id: 8, fileName: 'Dune (Herbert).cbz', status: 'ready', embeddedMetadata: {} });
+        (metadataFetchPipeline as any).runWithSources = vi.fn().mockResolvedValue({ resolved: {}, sources: {} });
+        await (service as any).autoFetchMetadataAsync(8);
+        expect(repo.update).not.toHaveBeenCalledWith(8, expect.objectContaining({ fetchedMetadata: expect.anything() }));
+      });
+    });
+
+    it('searches by what the library regex rules read from the file name', async () => {
+      const { service, repo, regexMetadata, metadataFetchPipeline } = makeService();
+      repo.findById.mockResolvedValue({ id: 8, fileName: 'berserk_21_miura.cbz', status: 'ready', targetLibraryId: 4, embeddedMetadata: {} });
+      repo.findLibraryRegexMetadata.mockResolvedValue({ rules: [{ pattern: '^(?<series>[a-z]+)_(?<seriesIndex>\\d+)_(?<authors>[a-z]+)$' }] });
+      regexMetadata.evaluate.mockResolvedValue({
+        matched: true,
+        diagnostics: [],
+        metadata: { seriesName: 'Berserk', seriesIndex: '21', authors: ['Miura'] },
+      });
+      (metadataFetchPipeline as any).runWithSources = vi.fn().mockResolvedValue({ resolved: {}, sources: {} });
+
+      await (service as any).autoFetchMetadataAsync(8, true);
+
+      expect(repo.findLibraryRegexMetadata).toHaveBeenCalledWith(4);
+      expect(regexMetadata.evaluate).toHaveBeenCalledWith(expect.objectContaining({ rules: expect.any(Array) }), 'berserk_21_miura.cbz');
+      expect(metadataFetchPipeline.runWithSources).toHaveBeenCalledWith(
+        expect.objectContaining({ title: 'Berserk Tome 21', author: 'Miura', seriesName: 'Berserk', seriesIndex: '21' }),
+        {},
+        4,
+        expect.anything(),
+      );
+    });
+
+    it('logs a failing regex rule set and falls back to the file name parser', async () => {
+      const { service, repo, regexMetadata, metadataFetchPipeline } = makeService();
+      repo.findById.mockResolvedValue({ id: 8, fileName: 'Berserk T21 (Miura).cbz', status: 'ready', targetLibraryId: 4, embeddedMetadata: {} });
+      repo.findLibraryRegexMetadata.mockResolvedValue({ rules: [{ pattern: '(' }] });
+      regexMetadata.evaluate.mockResolvedValue({ matched: false, diagnostics: [{ code: 'timeout' }], metadata: {} });
+      (metadataFetchPipeline as any).runWithSources = vi.fn().mockResolvedValue({ resolved: {}, sources: {} });
+
+      await (service as any).autoFetchMetadataAsync(8, true);
+
+      expect(Logger.prototype.warn).toHaveBeenCalledWith(expect.stringContaining('[book_dock.regex_search_hints] [fail] libraryId=4'));
+      expect(metadataFetchPipeline.runWithSources).toHaveBeenCalledWith(
+        expect.objectContaining({ title: 'Berserk Tome 21', author: 'Miura' }),
+        {},
+        4,
+        expect.anything(),
+      );
     });
 
     it('keeps extracted author and ISBN search terms when the title falls back to the filename', async () => {
@@ -898,6 +1056,8 @@ describe('BookDockIngestService', () => {
       expect(metadataFetchPipeline.runWithSources).toHaveBeenCalledWith(
         {
           title: 'The Sandman #001',
+          seriesName: 'The Sandman',
+          seriesIndex: '1',
           author: 'Neil Gaiman',
           isbn: '9781401284770',
           isAudiobook: false,

@@ -168,6 +168,7 @@ describe('Book Dock filesystem discovery', () => {
               gateway as never,
               registry,
               keptFiles,
+              {} as never,
             ),
         },
         {

@@ -5,7 +5,14 @@ import { basename, dirname, extname, join, relative, sep } from 'path';
 import { mkdir, realpath, stat } from 'fs/promises';
 import { Readable } from 'stream';
 
-import { isAudioFormat, MetadataProviderKey, resolveBookDockSearchTitle, type BookDockMetadata } from '@bookorbit/types';
+import {
+  isAudioFormat,
+  MetadataProviderKey,
+  parseBookDockFileName,
+  resolveBookDockSearchTitle,
+  resolveRegexMetadataConfig,
+  type BookDockMetadata,
+} from '@bookorbit/types';
 import type { BookDockFileRow, NewBookDockFileRow } from '../../db/schema';
 import { resolveSearchMediaKind } from '../../common/utils/book-media.utils';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
@@ -15,6 +22,7 @@ import { waitForDirectoryStability } from '../../common/utils/fs-stability.utils
 import { SUPPORTED_BOOK_FORMATS, UploadValidatorService } from '../upload/upload-validator.service';
 import { UploadStorageService } from '../upload/upload-storage.service';
 import { AppSettingsService } from '../app-settings/app-settings.service';
+import { RegexMetadataService } from '../metadata/regex/regex-metadata.service';
 import { MetadataFetchPipeline } from '../metadata-fetch/metadata-fetch-pipeline';
 import { isExternalProviderIdKey } from '../metadata-fetch/provider-ids/provider-id.store';
 import { inspectEpubMediaOverlayFields } from '../reader/epub/epub-media-overlay-capability';
@@ -83,6 +91,7 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
     private readonly gateway: BookDockGateway,
     private readonly dockRegistry: LibraryDockRegistry,
     private readonly keptFiles: BookDockKeptFilesService,
+    private readonly regexMetadata: RegexMetadataService,
   ) {
     const appDataPath = this.config.get<string>('storage.appDataPath') ?? '/data';
     this.bookDockPath = this.config.get<string>('storage.bookDockPath') ?? join(appDataPath, 'book-dock');
@@ -478,6 +487,12 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
     return (await this.repo.bookLibraryExists(libraryId)) ? libraryId : null;
   }
 
+  /** The confidence auto-finalize asks of this row: its dock's own threshold, or the global one when it inherits. */
+  private async autoFinalizeThresholdFor(row: Pick<BookDockFileRow, 'dockId'>): Promise<number> {
+    const dock = row.dockId == null ? undefined : await this.dockRegistry.findById(row.dockId);
+    return dock?.autoFinalizeThreshold ?? (await this.appSettings.getAutoFinalizeSettings()).threshold;
+  }
+
   /** A library dock's own auto-fetch choice, or the global one when it inherits. */
   private async isAutoFetchEnabledFor(row: Pick<BookDockFileRow, 'dockId'>): Promise<boolean> {
     const dock = row.dockId == null ? undefined : await this.dockRegistry.findById(row.dockId);
@@ -494,24 +509,56 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
     return fields.mediaOverlayAvailable;
   }
 
+  /** A file with no embedded title is searched by what its library's regex rules read from its name, else by the generic name parser. */
+  private async searchHintsFromFileName(
+    fileName: string,
+    libraryId: number | null,
+  ): Promise<{ title: string; author?: string; seriesName?: string; seriesIndex?: string }> {
+    const fromRules = libraryId === null ? null : await this.regexSearchHints(fileName, libraryId);
+    return fromRules ?? parseBookDockFileName(fileName);
+  }
+
+  private async regexSearchHints(fileName: string, libraryId: number) {
+    const startedAt = Date.now();
+    try {
+      const config = resolveRegexMetadataConfig(await this.repo.findLibraryRegexMetadata(libraryId));
+      if (!config) return null;
+      const result = await this.regexMetadata.evaluate(config, fileName);
+      const failure = result.diagnostics.find((entry) => entry.code !== 'invalid_value');
+      if (failure) throw new Error(failure.code);
+      const { title, seriesName, seriesIndex, authors } = result.metadata;
+      const searchTitle = title?.trim() || (seriesName && seriesIndex ? `${seriesName} Tome ${seriesIndex}` : seriesName?.trim());
+      if (!result.matched || !searchTitle) return null;
+      return { title: searchTitle, author: authors?.[0], seriesName, seriesIndex };
+    } catch (err) {
+      this.logger.warn(
+        `[book_dock.regex_search_hints] [fail] libraryId=${libraryId} durationMs=${Date.now() - startedAt} errorClass=${err instanceof Error ? err.name : 'Error'} error="${sanitizeLogValue(err instanceof Error ? err.message : String(err))}" - library regex rules skipped; file name parsed instead`,
+      );
+      return null;
+    }
+  }
+
   private async autoFetchMetadataAsync(fileId: number, force = false): Promise<void> {
     const row = await this.repo.findById(fileId);
     if (!row || row.status === 'error') return;
     if (!force && !(await this.isAutoFetchEnabledFor(row))) return;
 
     const meta = row.embeddedMetadata;
+    // The same field rules the book will be refreshed by once it is on a shelf: the library it is
+    // headed for, and a read-along EPUB counted as narrated, so audiobook sources answer for it.
+    // Auto-finalize never files a row another module owns, so its library says nothing about one.
+    const libraryId = row.targetLibraryId ?? (row.autoFinalizeSuppressed ? null : await this.autoFinalizeLibraryId());
+    const hints = meta?.title?.trim() ? undefined : await this.searchHintsFromFileName(row.fileName, libraryId);
     const params = {
-      title: resolveBookDockSearchTitle(row.fileName, meta?.title),
-      author: meta?.authors?.[0] ?? undefined,
+      title: hints?.title ?? resolveBookDockSearchTitle(row.fileName, meta?.title),
+      author: meta?.authors?.[0] ?? hints?.author,
+      seriesName: hints?.seriesName,
+      seriesIndex: hints?.seriesIndex,
       isbn: meta?.isbn13?.trim() || meta?.isbn10?.trim() || undefined,
       isAudiobook: row.format != null && isAudioFormat(row.format),
       mediaKind: resolveSearchMediaKind([{ format: row.format, role: 'content' }], row.format != null && isAudioFormat(row.format)),
     };
     if (!params.title && !params.isbn) return;
-    // The same field rules the book will be refreshed by once it is on a shelf: the library it is
-    // headed for, and a read-along EPUB counted as narrated, so audiobook sources answer for it.
-    // Auto-finalize never files a row another module owns, so its library says nothing about one.
-    const libraryId = row.targetLibraryId ?? (row.autoFinalizeSuppressed ? null : await this.autoFinalizeLibraryId());
     const coverMedia = { hasEbook: !params.isAudiobook, hasAudio: params.isAudiobook || (await this.isReadAlong(row.absolutePath, row.format)) };
 
     await this.repo.update(fileId, { status: 'fetching' });
@@ -556,13 +603,19 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
           fetched.externalProviderIds = { ...fetched.externalProviderIds, [provider]: providerId };
         }
       }
+      // Scored before the file name fills anything in: only what a provider found says how well it matched.
+      const confidence = Object.keys(fetched).length > 0 ? computeConfidence(row.embeddedMetadata ?? {}, fetched) : null;
+      // A provider that found the book well enough for auto-finalize is trusted over the file name.
+      if (confidence === null || confidence < (await this.autoFinalizeThresholdFor(row))) {
+        fillFromFileNameHints(fetched, sources, row.embeddedMetadata, hints);
+      }
       const fetchedMetadataSources = normalizeBookDockMetadataSources(sources);
       const updates =
         Object.keys(fetched).length > 0
           ? {
               status: 'ready' as const,
               fetchedMetadata: fetched,
-              confidence: computeConfidence(row.embeddedMetadata ?? {}, fetched),
+              confidence,
               fetchedMetadataSources,
             }
           : force
@@ -696,6 +749,30 @@ function authorSimilarity(embAuthors: string[], fetchAuthors: string[]): number 
     }
   }
   return best;
+}
+
+/**
+ * A last-resort fill for what the file name gave: the merge lets a manual selection win over
+ * `fetchedMetadata`, and this only adds fields neither the file nor a provider has, so it never
+ * overrides either. Only a name that gave both series and volume is trusted.
+ */
+function fillFromFileNameHints(
+  fetched: BookDockMetadata,
+  sources: Record<string, string>,
+  embedded: BookDockMetadata | null,
+  hints: { author?: string; seriesName?: string; seriesIndex?: string } | undefined,
+): void {
+  if (!hints?.seriesName || !hints.seriesIndex) return;
+  const hasSeries = [embedded, fetched].some((meta) => meta?.seriesName || meta?.seriesIndex || meta?.seriesMemberships?.length);
+  if (!hasSeries) {
+    fetched.seriesName = hints.seriesName;
+    fetched.seriesIndex = hints.seriesIndex;
+    sources.seriesName = 'filename';
+  }
+  if (hints.author && !embedded?.authors?.length && !fetched.authors?.length) {
+    fetched.authors = [hints.author];
+    sources.authors = 'filename';
+  }
 }
 
 function computeConfidence(embedded: BookDockMetadata, fetched: BookDockMetadata): number {

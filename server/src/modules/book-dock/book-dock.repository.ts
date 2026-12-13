@@ -279,6 +279,11 @@ export class BookDockRepository {
     return row;
   }
 
+  async findLibraryRegexMetadata(libraryId: number) {
+    const [row] = await this.db.select({ regexMetadata: libraries.regexMetadata }).from(libraries).where(eq(libraries.id, libraryId)).limit(1);
+    return row?.regexMetadata ?? null;
+  }
+
   async findAll(opts: ListOptions): Promise<{ items: BookDockFileRow[]; total: number }> {
     const conditions = this.buildSelectionConditions(
       opts.status,
