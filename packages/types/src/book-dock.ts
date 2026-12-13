@@ -1,6 +1,7 @@
 import type { AudiobookChapter } from "./audiobook";
 import type { ComicMetadataFields, MetadataProviderKey, MetadataSeriesMembership } from "./metadata-fetch";
-import type { SeriesIndex } from "./series-index";
+import { isComicFormat } from "./book";
+import { parseSeriesIndex, type SeriesIndex } from "./series-index";
 
 export type BookDockFileStatus = "pending" | "extracting" | "fetching" | "ready" | "error";
 export type BookDockAutoFinalizeMetadataMode = "safe_merge" | "fetched_only" | "embedded_only";
@@ -259,6 +260,63 @@ export function resolveBookDockSearchTitle(fileName: string, metadataTitle?: str
   const extensionIndex = normalizedFileName.lastIndexOf(".");
   const stem = extensionIndex > 0 ? normalizedFileName.slice(0, extensionIndex) : normalizedFileName;
   return stem.trim() || undefined;
+}
+
+export interface BookDockFileNameHints {
+  /** The search query: "<series> Tome <n>" when a volume is found, else the cleaned name. */
+  title: string;
+  seriesName?: string;
+  seriesIndex?: string;
+  author?: string;
+  year?: number;
+}
+
+const FILE_EXTENSION = /\.([a-z0-9]{2,5})$/i;
+const YEAR_GROUP = /^(?:1[5-9]|20)\d{2}$/;
+const AUTHOR_GROUP = /^\p{L}[\p{L}\p{M}' .-]{0,59}$/u;
+const VOLUME_MARKER = /\s(T|Tome|Vol\.?|Volume|v|#)\s*(\d+(?:\.\d+)?)$/i;
+
+/**
+ * Reads a release-style file name such as `Berserk T21 (Miura) (2007) [Digital-1920] (PRiNTER-PapriKa+).cbz`.
+ * `[...]` groups are tags and dropped. A `(YYYY)` group is the year. Of the other `(...)` groups the
+ * author is the first one, only when it comes before the year (with no year: only when it is the
+ * sole group) and is plain words: later groups are release groups, and anything with digits or
+ * symbols is never an author.
+ * The author is read only from comic file names: for other formats a group is usually an edition
+ * note such as `(Unabridged)`.
+ * A volume marker (`T21`, `Tome 21`, `Vol.21`, `#21`, `v21`, ` - T21`) ending the cleaned name, after
+ * a series name, is reported as seriesName/seriesIndex. Only the French `T` and `Tome` markers
+ * rewrite the title to "<series> Tome <n>"; with any other marker the cleaned name is kept, and
+ * with no marker no volume is invented.
+ */
+export function parseBookDockFileName(fileName: string): BookDockFileNameHints {
+  const extension = FILE_EXTENSION.exec(fileName.trim())?.[1];
+  const rawStem = fileName.trim().replace(FILE_EXTENSION, "").trim();
+  const groups: { text: string; index: number }[] = [];
+  const cleaned = rawStem
+    .replace(/\[[^\]]*\]/g, " ")
+    .replace(/\(([^()]*)\)/g, (_match, text: string, index: number) => {
+      groups.push({ text: text.trim(), index });
+      return " ";
+    })
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const yearGroup = groups.find((group) => YEAR_GROUP.test(group.text));
+  const others = groups.filter((group) => group !== yearGroup);
+  const first = others[0];
+  const authorGroup = first && (yearGroup ? first.index < yearGroup.index : others.length === 1) ? first : undefined;
+  const hints = {
+    author: extension && isComicFormat(extension) && authorGroup && AUTHOR_GROUP.test(authorGroup.text) ? authorGroup.text : undefined,
+    year: yearGroup ? Number(yearGroup.text) : undefined,
+  };
+
+  const marker = VOLUME_MARKER.exec(cleaned);
+  const seriesName = marker ? cleaned.slice(0, marker.index).replace(/[\s\-–:,]+$/, "") : "";
+  const seriesIndex = marker ? parseSeriesIndex(marker[2].replace(/^0+(?=\d)/, "")) : null;
+  if (!marker || !seriesName || !seriesIndex) return { title: cleaned || rawStem, ...hints };
+  const french = /^t(?:ome)?$/i.test(marker[1]);
+  return { title: french ? `${seriesName} Tome ${seriesIndex}` : cleaned, seriesName, seriesIndex, ...hints };
 }
 
 export interface BookDockMetadata {
